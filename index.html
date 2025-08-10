@@ -1,0 +1,559 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Racer Dodge (single-file)</title>
+<style>
+  :root{
+    --bg:#0f1724;
+    --panel:#0b1220cc;
+    --accent:#06b6d4;
+    --muted:#94a3b8;
+    --danger:#ef4444;
+  }
+  html,body{height:100%;margin:0;background:linear-gradient(180deg,var(--bg),#071022);font-family:Inter,system-ui,Segoe UI,Roboto,Helvetica,Arial;}
+  .wrap{display:flex;flex-direction:column;height:100%;gap:8px;padding:12px;box-sizing:border-box;}
+  header{display:flex;align-items:center;gap:12px;color:white}
+  h1{font-size:18px;margin:0}
+  .top-right{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .status{padding:6px 10px;border-radius:10px;background:var(--panel);color:var(--muted);font-size:13px}
+  #gameArea{flex:1;display:flex;align-items:center;justify-content:center;position:relative}
+  canvas{border-radius:12px;background:linear-gradient(180deg,#071827, #04111a);box-shadow:0 10px 30px rgba(2,6,23,.6)}
+  .hud{position:absolute;left:12px;top:12px;color:white;font-size:13px;background:var(--panel);padding:8px;border-radius:8px;backdrop-filter:blur(4px)}
+  .controls{position:absolute;right:12px;bottom:12px;display:flex;gap:8px;align-items:center}
+  .btn{padding:12px 14px;border-radius:10px;background:rgba(255,255,255,0.06);color:white;border:1px solid rgba(255,255,255,0.04);user-select:none}
+  .btn:active{transform:translateY(1px)}
+  .status-dot{width:10px;height:10px;border-radius:50%;display:inline-block;margin-right:6px;vertical-align:middle}
+  .connected{background:limegreen}
+  .disconnected{background:crimson}
+  .footer{font-size:12px;color:var(--muted);display:flex;gap:12px;align-items:center}
+  .mini{font-size:11px;color:var(--muted)}
+  /* touch controls for small screens */
+  @media (max-width:820px){
+    canvas{width:100%;height:70vh;object-fit:cover}
+    .btn{padding:14px 16px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Racer — dodge the walls</h1>
+    <div class="top-right">
+      <div id="connStatus" class="status"><span class="status-dot disconnected"></span><span id="connText">disconnected</span></div>
+      <div id="playerId" class="status">ID: —</div>
+    </div>
+  </header>
+
+  <div id="gameArea">
+    <canvas id="game" width="720" height="1080"></canvas>
+
+    <div class="hud" id="hud">
+      <div>Score: <span id="score">0</span></div>
+      <div class="mini">Use ← → or A/D. On mobile, use buttons.</div>
+    </div>
+
+    <div class="controls" id="controls">
+      <div class="btn" id="leftBtn">◀</div>
+      <div class="btn" id="rightBtn">▶</div>
+      <div class="btn" id="joinBtn" title="(Re)join server">Join</div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <div class="mini">Server messages use the envelope: <code>{ messageType, data }</code></div>
+    <div class="mini" style="margin-left:auto">Local fallback: <span id="mode">offline</span></div>
+  </div>
+</div>
+
+<script>
+/*
+ Single-file canvas racer client
+ - Connects to a WebSocket server expecting messages in the envelope:
+   { messageType: string, data: <any> }
+ - When connected, sends: { messageType: "JoinedGame", data: {} }
+ - On player movement sends: { messageType: "Move", data: { x: number, vx: number, t: number } }
+ - Handles server messages:
+    "PlayerMoved" -> data: { playerId, x }
+    "MapUpdated"  -> data: { walls: [{x,y,w,h}], pace?:number, seed?:string }
+ - Provides local fallback simulation when server is missing.
+*/
+
+const WS_URL = (() => {
+  // default to same host at /ws, try secure if page is secure
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  return `${proto}://${location.host}/ws`;
+})();
+
+// --- Canvas and layout ---
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d', { alpha: false });
+let W = canvas.width, H = canvas.height;
+
+// scale canvas for high-DPI
+function resizeCanvas() {
+  const ratio = window.devicePixelRatio || 1;
+  // keep portrait orientation for the game (wider height)
+  const maxW = Math.min(window.innerWidth - 40, 900);
+  const maxH = Math.min(window.innerHeight - 180, 1400);
+  // maintain the same aspect ratio as initial canvas
+  const aspect = W / H;
+  let w = maxW, h = Math.round(w / aspect);
+  if (h > maxH) { h = maxH; w = Math.round(h * aspect); }
+  canvas.style.width = w + 'px';
+  canvas.style.height = h + 'px';
+  canvas.width = Math.round(w * ratio);
+  canvas.height = Math.round(h * ratio);
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// --- UI elements ---
+const connStatusDot = document.querySelector('.status-dot');
+const connText = document.getElementById('connText');
+const playerIdEl = document.getElementById('playerId');
+const scoreEl = document.getElementById('score');
+const modeEl = document.getElementById('mode');
+const joinBtn = document.getElementById('joinBtn');
+
+function setConnected(connected){
+  connStatusDot.classList.toggle('connected', connected);
+  connStatusDot.classList.toggle('disconnected', !connected);
+  connText.textContent = connected ? 'connected' : 'disconnected';
+}
+
+// --- Game state ---
+const localId = 'p-' + Math.random().toString(36).slice(2,9);
+let serverPlayerId = null;
+let connected = false;
+
+const player = {
+  id: localId,
+  x: 0.5, // normalized [0..1] -> center horizontally relative
+  w: 0.06,
+  h: 0.06,
+  color: randomColor(),
+  vx: 0,
+};
+
+const otherPlayers = new Map(); // id -> { x, color, lastSeen }
+
+let score = 0;
+let playing = true;
+
+// walls are represented in normalized coordinates relative to canvas (x,y,w,h) with y measured from top (0)..bottom (1).
+let walls = []; // array of {x,y,w,h,color}
+let mapPace = 1.0; // how quickly walls move downward (normalized units per second)
+let lastMapUpdateAt = 0;
+
+// Local fallback generator (only runs if server doesn't provide map)
+let localMapSeed = Math.random();
+let localMapTimer = 0;
+let fallbackMode = true;
+
+// timing
+let lastTime = performance.now();
+
+// movement smoothing
+const MOVE_SEND_INTERVAL = 60; // ms at most send move this often
+let lastMoveSent = 0;
+
+// Input
+const input = { left:false, right:false };
+
+// --- WebSocket handling ---
+let ws = null;
+let reconnectAttempt = 0;
+const MAX_RECONNECT = 10;
+
+function connectWS(url = WS_URL) {
+  if (ws) ws.close();
+  ws = new WebSocket(url);
+  ws.addEventListener('open', () => {
+    connected = true; reconnectAttempt = 0;
+    setConnected(true);
+    playerIdEl.textContent = 'ID: ' + localId;
+    modeEl.textContent = 'online';
+    // announce to server
+    sendEnvelope('JoinedGame', { playerId: localId, color: player.color });
+    // also request map update if needed
+  });
+
+  ws.addEventListener('message', ev => {
+    try {
+      const env = JSON.parse(ev.data);
+      if (!env || typeof env.messageType !== 'string') return;
+      handleServerMessage(env.messageType, env.data);
+    } catch (err) {
+      console.warn('bad message', err, ev.data);
+    }
+  });
+
+  ws.addEventListener('close', () => {
+    connected = false;
+    setConnected(false);
+    modeEl.textContent = 'offline';
+    // show disconnected but keep local simulation
+    // try to reconnect with backoff
+    retryConnect();
+  });
+
+  ws.addEventListener('error', (e) => {
+    console.warn('ws error', e);
+    ws.close();
+  });
+}
+
+function retryConnect() {
+  if (reconnectAttempt >= MAX_RECONNECT) return;
+  reconnectAttempt++;
+  const delay = Math.min(3000 + reconnectAttempt * 500, 10000);
+  setTimeout(() => {
+    connectWS();
+  }, delay);
+}
+
+function sendEnvelope(messageType, data){
+  const env = { messageType, data };
+  const txt = JSON.stringify(env);
+  if (connected && ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(txt);
+  }
+}
+
+// server message handler
+function handleServerMessage(type, data){
+  if (type === 'PlayerMoved') {
+    // expect data: { playerId, x, vx, t }
+    if (!data || !data.playerId) return;
+    if (data.playerId === localId) return;
+    otherPlayers.set(data.playerId, {
+      x: clamp01(Number(data.x) || 0),
+      vx: Number(data.vx) || 0,
+      color: data.color || '#8888ff',
+      lastSeen: performance.now(),
+    });
+  } else if (type === 'MapUpdated') {
+    // expect data: { walls: [{x,y,w,h,color}], pace?:number }
+    if (data && Array.isArray(data.walls)) {
+      walls = data.walls.map(w => ({
+        x: Number(w.x) || 0,
+        y: Number(w.y) || 0,
+        w: Number(w.w) || 0,
+        h: Number(w.h) || 0,
+        color: w.color || '#ff6b6b'
+      }));
+      mapPace = Number(data.pace) || 1.0;
+      lastMapUpdateAt = performance.now();
+      fallbackMode = false;
+      modeEl.textContent = 'online';
+    }
+  } else if (type === 'JoinedGame') {
+    // server can reply with assigned playerId or ack
+    if (data && data.playerId) {
+      serverPlayerId = data.playerId;
+      playerIdEl.textContent = 'ID: ' + serverPlayerId;
+    }
+  } else {
+    console.log('Unknown server messageType', type, data);
+  }
+}
+
+// expose join button for manual connection
+joinBtn.addEventListener('click', () => {
+  connectWS();
+});
+
+// --- Game logic ---
+function update(dt) {
+  // input -> vx
+  const speed = 0.6; // normalized units per second
+  if (input.left && !input.right) player.vx = -speed;
+  else if (input.right && !input.left) player.vx = speed;
+  else player.vx = 0;
+
+  // integrate position
+  player.x += player.vx * dt;
+  player.x = clamp01(player.x);
+
+  // send move to server occasionally
+  const now = performance.now();
+  if (now - lastMoveSent >= MOVE_SEND_INTERVAL) {
+    lastMoveSent = now;
+    sendEnvelope('Move', { playerId: localId, x: player.x, vx: player.vx, t: Date.now() });
+  }
+
+  // update other players stale removal
+  for (const [id, p] of otherPlayers) {
+    if (performance.now() - p.lastSeen > 8000) otherPlayers.delete(id);
+  }
+
+  // walls movement -- walls move downward (increasing y)
+  const dy = mapPace * dt;
+  for (const w of walls) w.y += dy;
+
+  // remove walls that pass bottom
+  walls = walls.filter(w => w.y - w.h < 1.2);
+
+  // local fallback map generator
+  if (fallbackMode) {
+    localMapTimer += dt;
+    // spawn new walls periodically
+    const spwn = 0.9 - Math.min(0.6, Math.floor(score/15) * 0.05); // spawn frequency decreases as score increases
+    if (localMapTimer > spwn) {
+      localMapTimer = 0;
+      spawnWallsLocal();
+    }
+  }
+
+  // collision detection with walls
+  const px = player.x, pw = player.w;
+  const py = 1 - player.h - 0.02; // player anchored near bottom
+  for (const w of walls) {
+    if (rectsOverlapNorm({x:px - pw/2, y: py - player.h/2, w: pw, h: player.h},
+                         {x:w.x, y:w.y, w:w.w, h:w.h})) {
+      // collision
+      onCrash();
+      break;
+    }
+  }
+
+  // increment score slowly
+  score += dt * 1.2;
+  scoreEl.textContent = Math.floor(score);
+}
+
+let crashed = false;
+function onCrash(){
+  if (crashed) return;
+  crashed = true;
+  playing = false;
+  // flash and reset after a short delay
+  setTimeout(() => {
+    // reset everything
+    walls = [];
+    score = 0;
+    crashed = false;
+    playing = true;
+    // if server present, ask for map sync
+    if (connected) sendEnvelope('JoinedGame', { playerId: localId });
+    else fallbackMode = true;
+  }, 900);
+}
+
+// spawn a pair of walls with a gap at random horizontal location (local fallback)
+function spawnWallsLocal(){
+  const gapSize = clamp(0.18 - Math.min(0.08, Math.floor(score/100)*0.01), 0.09, 0.32);
+  const minX = 0.06, maxX = 0.94 - gapSize;
+  const gapX = minX + Math.random() * (maxX - minX);
+  const wallThickness = 0.06 + Math.random() * 0.07;
+  const yStart = -0.12; // spawn slightly above
+  // left wall
+  walls.push({ x: 0, y: yStart, w: gapX, h: wallThickness + 0.2 * Math.random(), color: '#ff6b6b' });
+  // right wall
+  walls.push({ x: gapX + gapSize, y: yStart, w: 1 - (gapX + gapSize), h: wallThickness + 0.2 * Math.random(), color: '#ff6b6b' });
+}
+
+// --- Drawing ---
+function draw() {
+  // clear (background fill)
+  ctx.fillStyle = '#041827';
+  ctx.fillRect(0,0,canvas.width, canvas.height);
+
+  // convert normalized coords to pixels
+  const cw = canvas.width / (window.devicePixelRatio || 1);
+  const ch = canvas.height / (window.devicePixelRatio || 1);
+
+  // track field
+  const margin = 24;
+  const fieldX = margin;
+  const fieldY = margin;
+  const fieldW = cw - margin*2;
+  const fieldH = ch - margin*2;
+
+  // draw outer track
+  roundRect(ctx, fieldX-6, fieldY-6, fieldW+12, fieldH+12, 14);
+  ctx.fillStyle = '#05131a';
+  ctx.fill();
+
+  // terrain grid (perspective)
+  drawTrackGrid(ctx, fieldX, fieldY, fieldW, fieldH);
+
+  // draw walls
+  for (const w of walls) {
+    drawWallNorm(ctx, w, fieldX, fieldY, fieldW, fieldH);
+  }
+
+  // draw other players
+  for (const [id,p] of otherPlayers) {
+    drawPlayerNorm(ctx, p.x, p.color, fieldX, fieldY, fieldW, fieldH, id);
+  }
+
+  // draw local player
+  drawPlayerNorm(ctx, player.x, player.color, fieldX, fieldY, fieldW, fieldH, player.id, true);
+
+  // optionally draw HUD overlay (score done via DOM)
+}
+
+// helper to draw a player given normalized x
+function drawPlayerNorm(ctx, nx, color, fx, fy, fw, fh, id, isLocal=false){
+  const px = fx + nx * fw;
+  const py = fy + fh * 0.92; // anchored near bottom
+  const pw = fw * player.w;
+  const ph = fh * player.h;
+  ctx.save();
+  // body
+  roundRect(ctx, px - pw/2, py - ph/2, pw, ph, 8);
+  ctx.fillStyle = color;
+  ctx.fill();
+  // outline
+  ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  if (isLocal) {
+    // small glow
+    ctx.beginPath();
+    ctx.arc(px, py - ph/2 - 6, 8, 0, Math.PI*2);
+    ctx.fillStyle = 'rgba(255,255,255,0.03)';
+    ctx.fill();
+  } else {
+    // draw small tag
+    ctx.font = '11px system-ui,Inter';
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.textAlign = 'center';
+    ctx.fillText(id.slice(0,4), px, py - ph/2 - 8);
+  }
+  ctx.restore();
+}
+
+function drawWallNorm(ctx, w, fx, fy, fw, fh){
+  const x = fx + w.x * fw;
+  const y = fy + w.y * fh;
+  const ww = w.w * fw;
+  const hh = w.h * fh;
+  ctx.save();
+  ctx.fillStyle = w.color || '#ff6b6b';
+  ctx.fillRect(x, y, ww, hh);
+  ctx.globalCompositeOperation = 'lighter';
+  // subtle highlight
+  ctx.fillStyle = 'rgba(255,255,255,0.02)';
+  ctx.fillRect(x, y, ww, Math.min(5, hh));
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.restore();
+}
+
+// draw track grid for perspective
+function drawTrackGrid(ctx, x, y, w, h){
+  ctx.save();
+  // center line
+  ctx.fillStyle = 'rgba(255,255,255,0.03)';
+  ctx.fillRect(x + w/2 - 1, y, 2, h);
+
+  // perspective stripes - repeated horizontal bands
+  const bands = 18;
+  for (let i=0;i<bands;i++){
+    const t = i / bands;
+    const bandY = y + t * h;
+    const alpha = 0.02 + (1 - t)*0.02;
+    ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+    ctx.fillRect(x, bandY, w, 1);
+  }
+  ctx.restore();
+}
+
+// --- utility draw funcs ---
+function roundRect(ctx,x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r);
+  ctx.closePath();
+}
+
+// collision in normalized space
+function rectsOverlapNorm(a,b){
+  // a: {x,y,w,h} etc; x,y are top-left
+  return !(a.x+a.w < b.x || b.x + b.w < a.x || a.y + a.h < b.y || b.y + b.h < a.y);
+}
+
+// clamp helpers
+function clamp(v, a, b){ return Math.max(a, Math.min(b, v)); }
+function clamp01(v){ return clamp(v, 0, 1); }
+
+// random color
+function randomColor(){
+  const hue = Math.floor(Math.random()*360);
+  return `hsl(${hue} 80% 55%)`;
+}
+
+// --- input handling ---
+window.addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') input.left = true;
+  if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') input.right = true;
+});
+window.addEventListener('keyup', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') input.left = false;
+  if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') input.right = false;
+});
+
+// Touch & mouse controls for left/right buttons
+const leftBtn = document.getElementById('leftBtn');
+const rightBtn = document.getElementById('rightBtn');
+
+function bindPress(el, onStart, onEnd){
+  el.addEventListener('pointerdown', e => { e.preventDefault(); onStart(); el.setPointerCapture(e.pointerId); });
+  el.addEventListener('pointerup', e => { e.preventDefault(); onEnd(); try{el.releasePointerCapture(e.pointerId);}catch{} });
+  el.addEventListener('pointercancel', e => { e.preventDefault(); onEnd(); });
+  el.addEventListener('mouseleave', e => { if (e.buttons === 1) onEnd(); });
+}
+bindPress(leftBtn, ()=> input.left = true, ()=> input.left = false);
+bindPress(rightBtn, ()=> input.right = true, ()=> input.right = false);
+
+// allow clicking canvas to steer towards x
+canvas.addEventListener('pointerdown', e => {
+  const rect = canvas.getBoundingClientRect();
+  const px = (e.clientX - rect.left) / rect.width;
+  player.x = clamp01(px);
+  // immediate move send
+  sendEnvelope('Move', { playerId: localId, x: player.x, vx: player.vx, t: Date.now() });
+});
+
+// --- main loop ---
+function loop(now) {
+  const dt = Math.min(0.06, (now - lastTime) / 1000);
+  lastTime = now;
+  if (playing) update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// start offline simulation immediately
+fallbackMode = true;
+setConnected(false);
+modeEl.textContent = 'offline';
+
+// try to auto-connect once after a small delay
+setTimeout(() => connectWS(), 400);
+
+// --- Helper endpoints for development: expose functions in console ---
+window.Racer = {
+  sendEnvelope,
+  connectWS,
+  ws: () => ws,
+  localId,
+  spawnWallsLocal,
+  walls,
+};
+
+// some small polish: reduce sharpness on low-dpi screens
+ctx.imageSmoothingEnabled = true;
+
+</script>
+</body>
+</html>
